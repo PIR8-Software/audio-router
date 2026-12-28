@@ -132,8 +132,11 @@ final class StartupGate {
             // killed; a popup the user closed stays closed.
             if (popupOpen) return Decision.SKIP_POPUP_OPEN;
             if (!s.popupOpenAtDetach || !selectorOn) return Decision.SKIP_RECONNECT;
-            if (!unlocked) { s.pending = true; return Decision.SKIP_LOCKED; }
-            return Decision.OFFER;
+            // The old window died. Its acknowledgement cannot satisfy the restore.
+            s.satisfied = false;
+            s.dockedNow = true;
+            s.detachAt = Long.MIN_VALUE;
+            return offerOrSkip(s, selectorOn, unlocked, false);
         }
         if (s.dockedNow && s.satisfied) {
             // Duplicate attach signal within one continuous dock presence
@@ -175,6 +178,7 @@ final class StartupGate {
     static void markShown(State s) {
         s.satisfied = true;
         s.pending = false;
+        s.popupOpenAtDetach = false; // No outstanding restore after launch or explicit Stop.
     }
 
     private static void rememberDetach(State s, boolean popupOpen, long now) {

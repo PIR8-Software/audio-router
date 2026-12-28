@@ -4,6 +4,12 @@ Audio Router is an accessibility-service experiment. Enabling it lets the app
 read and click the system media-output chooser. That is powerful. Enable it
 only if you accept that scope.
 
+Automatic dock popups also require separate **Display over other apps** access.
+Android grants this broadly. Audio Router uses it only for the compact external
+chooser, never for a phone overlay. Revoke it in Settings to disable overlays;
+manual Open still works. Display eligibility uses Android's public presentation
+category, not authentication of a particular monitor. Connect only trusted screens.
+
 ## Reporting
 
 Use GitHub private vulnerability reporting if it is enabled on this

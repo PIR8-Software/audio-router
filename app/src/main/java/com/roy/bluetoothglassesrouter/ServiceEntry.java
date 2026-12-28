@@ -13,6 +13,75 @@ package com.roy.bluetoothglassesrouter;
  * the acquisition cooldown is still active.
  */
 final class ServiceEntry {
+    /** One automatic offer. Only record display ids and fixed diagnostic categories. */
+    static final class DockAttempt {
+        private boolean retired, eligible, confirmed, live;
+        private String display = "none", request = "not requested";
+        private int panel = -1, picker = -1;
+        String stage = "lookup";
+        int contextDisplay = -1;
+
+        // ViewRootImpl maps both errors to InvalidDisplayException. Never retain the
+        // window description, exception text or anything outside this allowlist.
+        static String rejection(String message) {
+            if (message == null) return "unknown";
+            if (message.endsWith(" -- the specified display can not be found")) return "ADD_INVALID_DISPLAY";
+            if (message.contains(" -- the specified window type ") && message.endsWith(" is not valid"))
+                return "ADD_INVALID_TYPE";
+            return "unknown";
+        }
+
+        void target(int id, boolean valid, int state, boolean presentation) {
+            if (retired) return;
+            eligible = eligibleTarget(id, valid, state, presentation, false);
+            display = "target=" + id + " valid=" + valid + " state=" + state + " presentation=" + presentation;
+        }
+
+        static boolean eligibleTarget(int id, boolean valid, int state, boolean presentation, boolean privateDisplay) {
+            return DockMemory.candidate(id, valid, presentation, privateDisplay) && state == 2 /* Display.STATE_ON */;
+        }
+
+        void show(Runnable addWindow) {
+            stage = "show";
+            try {
+                addWindow.run();
+            } catch (RuntimeException denied) {
+                retire();
+                throw denied;
+            }
+            stage = "await-draw";
+        }
+
+        boolean check(boolean granted, boolean unlocked, boolean present, boolean watching,
+                      java.util.function.Consumer<String> close) {
+            if (retired) return false;
+            String reason = !granted ? "Display over other apps not allowed"
+                    : !unlocked ? "phone locked" : !present ? "external window lost"
+                    : !watching ? "monitoring disabled" : null;
+            if (reason == null) return true;
+            retire();
+            close.accept(reason);
+            return false;
+        }
+
+        void visible(boolean liveRows, boolean needsPicker, AcquireSequencer seq, Runnable redraw) {
+            if (retired || !eligible) return;
+            live = liveRows;
+            if (confirmed) return;
+            confirmed = true; // set before potentially synchronous acquisition/redraw
+            if (!live && needsPicker && seq.pendingAction() == null) seq.acquireThen("popup open", redraw);
+        }
+
+        void retire() { retired = true; }
+        void panelRequested(boolean accepted) { if (!retired) request = accepted ? "requested" : "unavailable"; }
+        void panelObserved(int id) { if (!retired) panel = id; }
+        void pickerObserved(int id) { if (!retired) picker = id; }
+        String summary() {
+            return display + " stage=" + stage + " context=" + contextDisplay
+                    + " panel=" + request + " observed=" + (panel < 0 ? "none" : panel)
+                    + " picker=" + (picker < 0 ? "none" : picker) + " live=" + live;
+        }
+    }
 
     /** Android-free adapter for {@code refreshOutputs} side effects. */
     interface RefreshHost {
@@ -120,6 +189,23 @@ final class ServiceEntry {
     /** Called only for a live, not-yet-consumed session. Stale/repeat skip it. */
     interface DoneLookup {
         VerifiedPicker lookup();
+    }
+
+    /** Main-thread work owned by a popup, not by whichever window is visible later. */
+    static final class PopupWork {
+        private long generation;
+
+        Runnable confirmation(Runnable poll) {
+            long owner = generation;
+            return () -> {
+                if (owner == generation) poll.run();
+            };
+        }
+
+        void retire(AcquireSequencer seq) {
+            generation++;
+            seq.cancel();
+        }
     }
 
     /** Fresh popup session: clear the one-shot so the new token may click once. */

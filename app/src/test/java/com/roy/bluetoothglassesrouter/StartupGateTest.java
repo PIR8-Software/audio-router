@@ -22,6 +22,25 @@ public class StartupGateTest {
         return new StartupGate.State();
     }
 
+    @Test public void consumedOfferCannotRestoreOnBlipButRealAttachHonorsSwitch() {
+        for (boolean enabled : new boolean[]{false, true}) {
+            StartupGate.State s = state();
+            StartupGate.decide(s, StartupGate.Trigger.ATTACH, BOOT, true, true, true, false, NOW);
+            StartupGate.markShown(s);
+            StartupGate.decide(s, StartupGate.Trigger.DETACH, BOOT, false, true, true, true, NOW + 1);
+            // Stop while the display is gone, before the system can restore our popup.
+            StartupGate.markShown(s);
+            assertEquals(StartupGate.Decision.SKIP_RECONNECT, StartupGate.decide(s,
+                    StartupGate.Trigger.ATTACH, BOOT, true, enabled, true, false, NOW + 2));
+            assertEquals(StartupGate.Decision.SKIP_SATISFIED, StartupGate.decide(s,
+                    StartupGate.Trigger.START, BOOT, true, enabled, true, false, NOW + 3));
+            StartupGate.decide(s, StartupGate.Trigger.DETACH, BOOT, false, enabled, true, false, NOW + 4);
+            assertEquals(enabled ? StartupGate.Decision.OFFER : StartupGate.Decision.SKIP_NO_SELECTOR,
+                    StartupGate.decide(s, StartupGate.Trigger.ATTACH, BOOT, true, enabled, true, false,
+                            NOW + 5 + StartupGate.RECONNECT_WINDOW_MS));
+        }
+    }
+
     // ---- first run / install (never surprise the user at install or update) ----
 
     @Test public void firstRunWhileDockedIsConservativelySatisfied() {
@@ -146,6 +165,22 @@ public class StartupGateTest {
         // quick re-enumeration (same dock session): restore exactly one popup.
         assertEquals(StartupGate.Decision.OFFER,
                 StartupGate.decide(s, StartupGate.Trigger.ATTACH, BOOT, true, true, true, false, NOW + 41 + StartupGate.RECONNECT_WINDOW_MS / 2));
+    }
+
+    @Test public void lostWindowRestoreRemainsOwedUntilConfirmedEvenAcrossLock() {
+        StartupGate.State s = state();
+        StartupGate.decide(s, StartupGate.Trigger.START, BOOT, false, true, true, false, NOW);
+        StartupGate.decide(s, StartupGate.Trigger.ATTACH, BOOT, true, true, true, false, NOW + 1);
+        StartupGate.markShown(s);
+        StartupGate.decide(s, StartupGate.Trigger.DETACH, BOOT, false, true, true, true, NOW + 2);
+        assertEquals(StartupGate.Decision.SKIP_LOCKED,
+                StartupGate.decide(s, StartupGate.Trigger.ATTACH, BOOT, true, true, false, false, NOW + 3));
+        // Neither a locked attach nor a request without a visible window is success.
+        for (int i = 4; i <= 5; i++) assertEquals(StartupGate.Decision.OFFER,
+                StartupGate.decide(s, StartupGate.Trigger.START, BOOT, true, true, true, false, NOW + i));
+        StartupGate.markShown(s);
+        assertEquals(StartupGate.Decision.SKIP_SATISFIED,
+                StartupGate.decide(s, StartupGate.Trigger.START, BOOT, true, true, true, false, NOW + 6));
     }
 
     @Test public void reconnectWithinWindowNeverReopensAClosedPopup() {

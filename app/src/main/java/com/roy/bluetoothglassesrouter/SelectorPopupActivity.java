@@ -2,6 +2,9 @@ package com.roy.bluetoothglassesrouter;
 
 import android.app.Activity;
 import android.app.ActivityOptions;
+import android.app.Dialog;
+import android.provider.Settings;
+import android.hardware.display.DisplayManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
@@ -32,8 +35,8 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Custom app popup placed on the external display while docked using ordinary
- * ActivityOptions.setLaunchDisplayId (no overlay permission). It lists ONLY rows
+ * Automatic dock offers use a secondary-display application overlay. Explicit opens
+ * retain the isolated Activity (no overlay permission). Both list ONLY rows
  * enumerated live from the system media output dialog by the accessibility service;
  * when enumeration is unavailable it says exactly that and shows no choices (never
  * invented rows, never a claim of ALL outputs). The current (routing) output is
@@ -70,9 +73,9 @@ public final class SelectorPopupActivity extends Activity {
 
     /** Live-instance tracker: the service's post-selection auto-refresh never reopens the
      *  popup behind a user who closed it (no surprise UI, no duplicate windows). */
-    private static volatile int instances = 0;
-
-    static boolean isOpen() { return instances > 0; }
+    static boolean isOpen() {
+        return (external != null && external.isShowing()) || !live.isEmpty();
+    }
 
     /** Live instances (at most one per external display) for the service's confirmed
      *  auto-success close: finish every open copy, nothing else. */
@@ -81,7 +84,26 @@ public final class SelectorPopupActivity extends Activity {
 
     /** Bounded close hook (confirmed automatic success only): finish our popup copies. */
     static void closeAll() {
+        if (external != null) external.dismiss();
         for (SelectorPopupActivity a : new java.util.ArrayList<>(live)) a.finish();
+    }
+
+    // Main thread only. Android can deliver a launch after Stop, and destroy
+    // the old Activity after the next operation has already started.
+    private static final String EXTRA_EPOCH = "popup_epoch";
+    private static long epoch = android.os.SystemClock.elapsedRealtimeNanos();
+
+    static void stopCurrent() {
+        epoch++;
+        releaseDisplay();
+        lastCloseWasUser = true;
+        for (SelectorPopupActivity a : live) a.sheet.dispose();
+        closeAll();
+        live.clear();
+    }
+
+    private static boolean current(Intent intent) {
+        return intent.getLongExtra(EXTRA_EPOCH, -1) == epoch;
     }
 
     /** True when the popup shows a usable LIVE route list (stale/empty snapshots don't count:
@@ -102,7 +124,109 @@ public final class SelectorPopupActivity extends Activity {
      *  the launch Intent (never static cross-process state); the Done cleanup is refused
      *  unless the service still owns exactly this acquisition session. */
     static final String EXTRA_SESSION = "session";
-    private long sessionToken = ChooserLifecycle.NO_SESSION;
+    private Sheet sheet;
+    private static DockPopup external;
+
+    static void releaseDisplay() {
+        if (external == null) return;
+        external.removed = true;
+        external.dismiss();
+    }
+
+    private static final class DockPopup extends Dialog {
+        final Sheet sheet;
+        final Display target;
+        boolean removed;
+
+        DockPopup(Context context, Display display, long session) {
+            super(context, android.R.style.Theme_Material_Dialog_NoActionBar);
+            target = display;
+            requestWindowFeature(Window.FEATURE_NO_TITLE);
+            getWindow().setType(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY);
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            setCanceledOnTouchOutside(false);
+            sheet = new Sheet(getContext(), getWindow(), session, this::dismiss);
+        }
+
+        @Override public void dismiss() {
+            sheet.dispose();
+            super.dismiss();
+            if (external != this) return;
+            external = null;
+            lastCloseWasUser = !removed && target.isValid();
+            BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
+            if (lastCloseWasUser && s != null) s.onPopupUserClosed();
+        }
+    }
+
+    static boolean eligible(Display d) {
+        return d != null && ServiceEntry.DockAttempt.eligibleTarget(d.getDisplayId(), d.isValid(),
+                d.getState(), (d.getFlags() & Display.FLAG_PRESENTATION) != 0,
+                (d.getFlags() & Display.FLAG_PRIVATE) != 0);
+    }
+
+    static DockMemory.Inventory inventory(DisplayManager dm) {
+        DockMemory.Inventory result = new DockMemory.Inventory();
+        for (Display d : dm.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION))
+            result.add(d.getDisplayId(), d.isValid(), d.getState(),
+                    (d.getFlags() & Display.FLAG_PRESENTATION) != 0,
+                    (d.getFlags() & Display.FLAG_PRIVATE) != 0);
+        return result;
+    }
+
+    static boolean overlayVisible(int target) {
+        if (external == null || !external.isShowing() || !eligible(external.target)) return false;
+        View decor = external.getWindow().getDecorView();
+        return decor.isAttachedToWindow() && decor.isShown() && decor.getWindowVisibility() == View.VISIBLE
+                && decor.getDisplay() != null && decor.getDisplay().getDisplayId() == target;
+    }
+
+    // Only a user-initiated open can request an Activity. No activity fallback
+    // on denied/removed displays, and no automatic UI on the handset.
+    static boolean deliver(Context ctx, List<SpikeMapper.Row> r, String prov, boolean stale,
+                           long session, boolean manual, int target, ServiceEntry.DockAttempt attempt) {
+        if (manual) {
+            launch(ctx, r, prov, stale, session);
+            return true;
+        }
+        DisplayManager dm = ctx.getSystemService(DisplayManager.class);
+        attempt.stage = "lookup";
+        attempt.contextDisplay = -1;
+        Display current = dm.getDisplay(target);
+        boolean valid = current != null && current.isValid();
+        attempt.target(target, valid, valid ? current.getState() : Display.STATE_UNKNOWN, false);
+        if (inventory(dm).ready(target) && eligible(current)) {
+            Display d = current;
+            attempt.target(target, true, d.getState(), true);
+            attempt.stage = "permission";
+            if (!Settings.canDrawOverlays(ctx)) return false;
+            rows = r;
+            provenance = prov;
+            staleRows = stale;
+            if (external == null || external.sheet.sessionToken != session
+                    || external.target.getDisplayId() != target) {
+                releaseDisplay();
+                attempt.stage = "construct";
+                Context host = ctx.getApplicationContext().createDisplayContext(d);
+                if (android.os.Build.VERSION.SDK_INT >= 30)
+                    host = host.createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null);
+                external = new DockPopup(host, d, session);
+            }
+            attempt.stage = "context";
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                Display actual = external.getContext().getDisplay();
+                attempt.contextDisplay = actual == null ? -1 : actual.getDisplayId();
+                if (attempt.contextDisplay != target) return false;
+            }
+            attempt.stage = "render";
+            external.sheet.render();
+            attempt.show(external::show);
+            lastCloseWasUser = false;
+            return true;
+        }
+        return false;
+    }
 
     // Surfaces sampled from the native media output selector capture (opaque, dark).
     private static final int SHEET = 0xFF303030;
@@ -114,32 +238,13 @@ public final class SelectorPopupActivity extends Activity {
     private static final int PREF_FILL = 0xFF2E7D32;
     private static final int FALL_FILL = 0xFF1565C0;
 
-    /** Visible auto-select countdown line; updated in place every 200ms while counting
-     *  (single stable line, 5..0 - no UI jump, no re-render per tick). */
-    private TextView countdownView;
-    private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final Runnable countdownTick = new Runnable() {
-        @Override public void run() {
-            BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
-            if (countdownView == null || isFinishing()) return;
-            String line = s == null ? "" : s.autoCountdownText();
-            countdownView.setText(line);
-            countdownView.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
-            if (s != null && s.autoArmed()) uiHandler.postDelayed(this, 200);
-        }
-    };
-
-    static void launch(Context ctx, List<SpikeMapper.Row> r, String prov, long session) {
-        launch(ctx, r, prov, false, session);
-    }
-
     static void launch(Context ctx, List<SpikeMapper.Row> r, String prov, boolean stale, long session) {
         rows = r == null ? Collections.<SpikeMapper.Row>emptyList() : r;
         provenance = prov == null ? "" : prov;
         staleRows = stale;
         Intent i = new Intent(ctx, SelectorPopupActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(EXTRA_SESSION, session);
+                .putExtra(EXTRA_SESSION, session).putExtra(EXTRA_EPOCH, epoch);
         ctx.startActivity(i, ActivityOptions.makeBasic()
                 .setLaunchDisplayId(SelectorOpener.pickDisplay(externalIds(ctx))).toBundle());
     }
@@ -153,18 +258,16 @@ public final class SelectorPopupActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        instances++;
+        if (!current(getIntent())) { finish(); return; }
         live.add(this);
         lastCloseWasUser = false; // open now: only a user finish may count as "closed"
-        sessionToken = getIntent().getLongExtra(EXTRA_SESSION, ChooserLifecycle.NO_SESSION);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
-        render();
+        renderIntent(getIntent());
     }
 
     @Override protected void onDestroy() {
-        uiHandler.removeCallbacksAndMessages(null);
-        live.remove(this);
-        if (--instances < 0) instances = 0;
+        if (sheet != null) sheet.dispose();
+        if (!live.remove(this)) { super.onDestroy(); return; }
         // isFinishing(): Done/back (user) vs system teardown with its display (kill).
         lastCloseWasUser = isFinishing();
         if (lastCloseWasUser) {
@@ -179,10 +282,54 @@ public final class SelectorPopupActivity extends Activity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (!current(intent) || isFinishing()) return;
         setIntent(intent); // keep the session token authoritative across recreation
-        sessionToken = intent.getLongExtra(EXTRA_SESSION, ChooserLifecycle.NO_SESSION);
-        render();
+        renderIntent(intent);
     }
+
+    private void renderIntent(Intent intent) {
+        if (sheet != null) sheet.dispose();
+        sheet = new Sheet(this, getWindow(), intent.getLongExtra(EXTRA_SESSION,
+                ChooserLifecycle.NO_SESSION), this::finish);
+        sheet.render();
+    }
+
+    /** Share the entire chooser and its display-specific resources across both hosts. */
+    private static final class Sheet extends android.content.ContextWrapper {
+    private final Window window;
+    private final long sessionToken;
+    private final Runnable close;
+    private boolean disposed;
+    private TextView countdownView;
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable countdownTick = new Runnable() {
+        @Override public void run() {
+            BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
+            if (countdownView == null || isFinishing()) return;
+            String line = s == null ? "" : s.autoCountdownText();
+            countdownView.setText(line);
+            countdownView.setVisibility(line.isEmpty() ? View.GONE : View.VISIBLE);
+            if (s != null && s.autoArmed()) uiHandler.postDelayed(this, 200);
+        }
+    };
+
+    Sheet(Context context, Window window, long session, Runnable close) {
+        super(context);
+        this.window = window;
+        this.sessionToken = session;
+        this.close = close;
+    }
+
+    private boolean isFinishing() {
+        return disposed || (getBaseContext() instanceof Activity && ((Activity)getBaseContext()).isFinishing());
+    }
+
+    private void dispose() {
+        disposed = true;
+        uiHandler.removeCallbacksAndMessages(null);
+    }
+
+    private void finish() { dispose(); close.run(); }
 
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
@@ -250,6 +397,7 @@ public final class SelectorPopupActivity extends Activity {
         TextView cp = roleChip("Preferred", isPref, PREF_FILL);
         cp.setContentDescription((isPref ? "Remove preferred role from " : "Set preferred role for ") + title);
         cp.setOnClickListener(v -> {
+            if (isFinishing()) return;
             BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
             String msg = s == null ? "Service disconnected; role unchanged." : s.toggleRole(title, true);
             lastResult = msg;
@@ -262,6 +410,7 @@ public final class SelectorPopupActivity extends Activity {
         TextView cf = roleChip("Fallback", isFb, FALL_FILL);
         cf.setContentDescription((isFb ? "Remove fallback role from " : "Set fallback role for ") + title);
         cf.setOnClickListener(v -> {
+            if (isFinishing()) return;
             BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
             String msg = s == null ? "Service disconnected; role unchanged." : s.toggleRole(title, false);
             lastResult = msg;
@@ -303,16 +452,31 @@ public final class SelectorPopupActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scroll, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
-        setContentView(root);
-        Window window = getWindow();
+        window.setContentView(root);
+        root.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                root.getViewTreeObserver().removeOnPreDrawListener(this);
+                root.post(() -> {
+                    if (isFinishing() || !root.isAttachedToWindow() || !root.isShown()
+                            || root.getWindowVisibility() != View.VISIBLE || root.getDisplay() == null) return;
+                    BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
+                    if (s != null) s.onPopupVisible(sessionToken, root.getDisplay().getDisplayId());
+                    uiHandler.removeCallbacks(countdownTick);
+                    uiHandler.post(countdownTick);
+                });
+                return true;
+            }
+        });
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         WindowManager.LayoutParams wlp = window.getAttributes();
         wlp.width = Math.min(dp(SelectorPopupModel.MAX_WIDTH_DP),
                 getResources().getDisplayMetrics().widthPixels);
         wlp.height = WindowManager.LayoutParams.WRAP_CONTENT;
         wlp.gravity = Gravity.CENTER;
-        wlp.dimAmount = SelectorPopupModel.SCRIM_DIM;
-        window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        if (wlp.type != WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) {
+            wlp.dimAmount = SelectorPopupModel.SCRIM_DIM;
+            window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
         window.setAttributes(wlp);
 
         // Header: app identity + outlined action pill (like the native sheet's outlined button).
@@ -356,6 +520,7 @@ public final class SelectorPopupActivity extends Activity {
         }
 
         refresh.setOnClickListener(v -> {
+            if (isFinishing()) return;
             BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
             if (s == null) {
                 lastResult = "Service disconnected; cannot refresh.";
@@ -452,6 +617,7 @@ public final class SelectorPopupActivity extends Activity {
                 row.setClickable(true);
                 row.setFocusable(true);
                 row.setOnClickListener(v -> {
+                    if (isFinishing()) return;
                     BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
                     if (s == null) {
                         lastResult = "Service disconnected; no row click attempted.";
@@ -497,6 +663,7 @@ public final class SelectorPopupActivity extends Activity {
                 && BluetoothGlassesRoutingService.connected.autoSelectEnabled();
         autoBtn.setText(curAutoOn ? "On" : "Off");
         autoBtn.setOnClickListener(v -> {
+            if (isFinishing()) return;
             BluetoothGlassesRoutingService s = BluetoothGlassesRoutingService.connected;
             String msg = s == null
                     ? "Service disconnected; auto-select unchanged."
@@ -555,6 +722,7 @@ public final class SelectorPopupActivity extends Activity {
         done.setPadding(dp(28), 0, dp(28), 0);
         done.setText("Done");
         done.setOnClickListener(v -> {
+            if (isFinishing()) return;
             // Shared session-owned cleanup : a bounded request for the
             // verified session-owned native picker's exact Done action (fail closed to a
             // normal popup close when absent/stale/unverified/repeat), then close OUR popup.
@@ -584,6 +752,8 @@ public final class SelectorPopupActivity extends Activity {
             diag.setVisibility(show ? View.VISIBLE : View.GONE);
             chevron.setRotation(show ? 180f : 0f);
         });
+    }
+
     }
 
     /** Height-capped scroll area: the dialog card stays bounded; only the device list scrolls. */

@@ -36,20 +36,26 @@ public final class MainActivity extends Activity {
         selector.setChecked(prefs.getBoolean("selector_auto_open",true));
         selector.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean("selector_auto_open",on).apply()); column.addView(selector);
 
+        text("Automatic popup needs Display over other apps for the compact external chooser. Manual Open works without it. After granting access, reconnect the display or use Test.",14);
+        button("Display over other apps: "+(Settings.canDrawOverlays(this)?"allowed":"not allowed"),
+                ()->openSettings(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:"+getPackageName()))));
         button("Open audio selector",()-> {
             BluetoothGlassesRoutingService service=BluetoothGlassesRoutingService.connected;
-            if(service==null)toast("Enable accessibility first");else new Handler(Looper.getMainLooper()).postDelayed(()->{service.openCustomPopupNow();updateStatus();},300);
+            if(service==null)toast("Enable accessibility first");else service.scheduleManualOpen();
         });
         button("Test popup-on-attach in 5 seconds",()-> {
             BluetoothGlassesRoutingService service=BluetoothGlassesRoutingService.connected;
             if(service==null)toast("Enable accessibility first");else {service.scheduleCustomPopupTest();updateStatus();}
         });
         button("Accessibility settings (you enable service)",()->openSettings(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
-        button("STOP selector and automation",()-> {
-            prefs.edit().putBoolean("selector_auto_open",false).apply();
-            if(BluetoothGlassesRoutingService.connected!=null) BluetoothGlassesRoutingService.connected.stopRouting();
-            render();
+        button("Stop current operation",()-> {
+            BluetoothGlassesRoutingService service=BluetoothGlassesRoutingService.connected;
+            if(service!=null) service.stopRouting(); else SelectorPopupActivity.stopCurrent();
+            updateStatus();
+            toast("Stopped. Display monitoring setting unchanged.");
         });
+        text("To stop monitoring future display connections, turn off the switch above.",14);
 
         // Diagnostics: collapsed by default, actionable status only.
         final TextView diagToggle=text("▸ Diagnostics",16);
@@ -82,6 +88,6 @@ public final class MainActivity extends Activity {
     private void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_LONG).show(); }
     private void openSettings(Intent intent) {
         try { startActivity(intent); }
-        catch(ActivityNotFoundException | SecurityException unavailable) { toast("Settings unavailable. Open Accessibility in system Settings manually."); }
+        catch(ActivityNotFoundException | SecurityException unavailable) { toast("Open the requested page manually in system Settings."); }
     }
 }

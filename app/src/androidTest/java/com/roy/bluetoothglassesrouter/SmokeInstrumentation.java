@@ -71,8 +71,19 @@ public final class SmokeInstrumentation extends Instrumentation {
             // STOP before the 1.5 s settle so no popup/acquisition runs on the emulator.
             runOnMainSync(()->BluetoothGlassesRoutingService.connected.stopRouting());
             waitForIdleSync();
-            require(!prefs.getBoolean("selector_auto_open",true),"STOP disables the selector opt-in and cancels the pending attach popup");
-            require(mainStatus().contains("Watching: false"),"STOP unregisters the display watcher");
+            SystemClock.sleep(DockMemory.SETTLE + 300);
+            require(prefs.getBoolean("selector_auto_open",false),"Stop preserves ON");
+            require(mainStatus().contains("Watching: true") && mainStatus().contains("Current operation stopped"),
+                    "Stop keeps watcher and cancels pending attach");
+            runOnMainSync(()->{
+                prefs.edit().putBoolean("selector_auto_open",false).commit();
+                BluetoothGlassesRoutingService.connected.scheduleManualOpen();
+                BluetoothGlassesRoutingService.connected.stopRouting();
+            });
+            SystemClock.sleep(600);
+            require(!prefs.getBoolean("selector_auto_open",true),"Stop preserves OFF");
+            require(mainStatus().contains("Watching: false") && mainStatus().contains("Current operation stopped"),
+                    "Stop cancels manual open without enabling watcher");
             PackageInfo info=c.getPackageManager().getPackageInfo(c.getPackageName(),PackageManager.GET_PERMISSIONS);
             List<String> permissions=info.requestedPermissions==null?Collections.emptyList():Arrays.asList(info.requestedPermissions);
             require(!permissions.contains("android.permission.INTERNET") && !permissions.contains("android.permission.RECORD_AUDIO")

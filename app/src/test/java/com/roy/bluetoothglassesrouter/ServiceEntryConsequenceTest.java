@@ -17,6 +17,116 @@ import static org.junit.Assert.*;
  * CLASSIFICATION (F5): behavioral (real execution of the production entry).
  */
 public class ServiceEntryConsequenceTest {
+    @Test public void onlyPublicAwakeExternalPresentationTargetsQualify() {
+        assertFalse(ServiceEntry.DockAttempt.eligibleTarget(0, true, 2, true, false));
+        assertFalse(ServiceEntry.DockAttempt.eligibleTarget(708, true, 2, false, false));
+        assertFalse(ServiceEntry.DockAttempt.eligibleTarget(708, true, 2, true, true));
+        assertTrue(ServiceEntry.DockAttempt.eligibleTarget(708, true, 2, true, false));
+    }
+
+    @Test public void showRejectedOnValidDesktopRetiresUntilFreshVisibleOffer() {
+        World w = new World();
+        w.seqHost.rowPresent = false; // no existing panel to reuse
+        ServiceEntry.DockAttempt denied = new ServiceEntry.DockAttempt();
+        denied.target(708, true, 2, true);
+        assertThrows(SecurityException.class, () -> denied.show(() -> { throw new SecurityException(); }));
+        denied.visible(false, true, w.seq, () -> fail("denied"));
+        assertNull(w.seq.pendingAction());
+        assertEquals("show", denied.stage);
+        ServiceEntry.DockAttempt next = new ServiceEntry.DockAttempt();
+        next.target(711, true, 2, true);
+        next.show(() -> {});
+        assertNull(w.seq.pendingAction());
+        next.visible(false, true, w.seq, () -> {});
+        next.visible(false, true, w.seq, () -> fail("duplicate"));
+        assertEquals(1, w.seqHost.launchPanelCalls);
+    }
+
+    @Test public void permissionLockDetachOrOptOutRetiresOnceAndCancelsCountdown() {
+        for (int loss = 0; loss < 4; loss++) {
+            World w = new World();
+            ServiceEntry.DockAttempt d = new ServiceEntry.DockAttempt();
+            d.target(708, true, 2, true);
+            AutoSelectPolicy.Countdown timer = new AutoSelectPolicy.Countdown();
+            timer.newSession(7);
+            assertFalse(timer.enable(7, false, 0));
+            assertTrue(d.check(true, true, true, true, reason -> fail(reason)));
+            d.visible(true, false, w.seq, () -> fail("already live"));
+            assertTrue(timer.onRowsReady(7, 500));
+            assertEquals(5000, timer.remaining(500));
+            assertFalse(d.check(loss != 0, loss != 1, loss != 2, loss != 3, reason -> {
+                timer.cancel(); w.refreshRuns++;
+            }));
+            assertFalse(d.check(true, true, true, true, reason -> fail("second close")));
+            assertEquals(1, w.refreshRuns);
+            assertFalse(timer.expireOnce(5500));
+        }
+    }
+
+    @Test public void rejectedWindowRetainsOnlyFixedReasonAndDisplayIds() {
+        ServiceEntry.DockAttempt dock = new ServiceEntry.DockAttempt();
+        dock.target(708, true, 2, true);
+        dock.stage = "show";
+        dock.contextDisplay = 708;
+        dock.retire();
+        assertTrue(dock.summary().contains("stage=show context=708"));
+        assertEquals("ADD_INVALID_DISPLAY", ServiceEntry.DockAttempt.rejection(
+                "Unable to add window private -- the specified display can not be found"));
+        assertEquals("ADD_INVALID_TYPE", ServiceEntry.DockAttempt.rejection(
+                "Unable to add window private -- the specified window type 2037 is not valid"));
+        assertEquals("unknown", ServiceEntry.DockAttempt.rejection("private"));
+        assertEquals("unknown", ServiceEntry.DockAttempt.rejection(null));
+    }
+
+    @Test public void sleepingDesktopCannotStartAcquisition() {
+        World w = new World();
+        ServiceEntry.DockAttempt dock = new ServiceEntry.DockAttempt();
+        dock.target(708, true, 1, true);
+        dock.visible(false, true, w.seq, () -> fail("asleep"));
+        assertNull(w.seq.pendingAction());
+        assertEquals(0, w.seqHost.launchPanelCalls);
+    }
+
+    @Test public void invalidDisplayOrStopRetiresDockBeforePanel() {
+        for (boolean valid : new boolean[]{false, true}) {
+            World w = new World();
+            ServiceEntry.DockAttempt dock = new ServiceEntry.DockAttempt();
+            dock.target(708, valid, 2, true);
+            if (valid) dock.retire(); // Stop before the posted visible callback
+            dock.visible(false, true, w.seq, () -> fail("retired"));
+            assertNull(w.seq.pendingAction());
+            assertTrue(dock.summary().contains("target=708 valid=" + valid + " state=2"));
+        }
+    }
+
+    @Test public void silentPanelRequestNeverCountsAsObservedOrLoopsOnEmptyRedraw() {
+        World w = new World();
+        w.seqHost.rowPresent = false;
+        ServiceEntry.DockAttempt dock = new ServiceEntry.DockAttempt();
+        dock.target(708, true, 2, true);
+        dock.visible(false, true, w.seq, () -> w.refreshRuns++);
+        dock.panelRequested(true);
+        w.sched.runDue(30000);
+        assertEquals(1, w.refreshRuns);
+        dock.visible(false, true, w.seq, () -> fail("second acquisition"));
+        assertEquals(1, w.seqHost.launchPanelCalls);
+        assertTrue(dock.summary().contains("panel=requested observed=none picker=none live=false"));
+        dock.retire();
+        String saved = dock.summary();
+        dock.panelObserved(0);
+        dock.pickerObserved(0);
+        assertEquals(saved, dock.summary());
+    }
+
+    @Test public void visibleLiveRowsNeverNeedAnotherPanel() {
+        World w = new World();
+        ServiceEntry.DockAttempt dock = new ServiceEntry.DockAttempt();
+        dock.target(708, true, 2, true);
+        dock.pickerObserved(0);
+        dock.visible(true, true, w.seq, () -> fail("already live"));
+        assertTrue(dock.summary().contains("panel=not requested observed=none picker=0 live=true"));
+        assertNull(w.seq.pendingAction());
+    }
 
     /** Shared clock, picker flag, and the production sequencer the service uses. */
     static final class World {
@@ -69,6 +179,25 @@ public class ServiceEntryConsequenceTest {
             // the sequencer host reports (service host writes SelectorPopupActivity.retainedOutcome).
             return SelectorPopupModel.retainedNotice(seqHost.lastRetained());
         }
+    }
+
+    @Test public void manualReplacementRejectsOldPollsButAllowsCurrentConfirmation() {
+        World w = new World();
+        ServiceEntry.PopupWork work = new ServiceEntry.PopupWork();
+        w.startSelection();
+        AcquireSequencerTest.Recorder closePickerAndPopup = new AcquireSequencerTest.Recorder();
+        Runnable automaticConfirm = work.confirmation(closePickerAndPopup);
+        w.seqHost.clock += 300;
+        w.seqHost.pickerOpen = true;
+        work.retire(w.seq);
+        Runnable currentConfirm = work.confirmation(closePickerAndPopup);
+        // Force captured callbacks even if the scheduler has removed them.
+        automaticConfirm.run();
+        w.stalePoll.run();
+        assertEquals("A must not close B", 0, closePickerAndPopup.runs);
+        assertEquals("A must not run its acquisition", 0, w.selection.runs);
+        currentConfirm.run();
+        assertEquals(1, closePickerAndPopup.runs);
     }
 
     private static void assertSuperseded(String shown) {

@@ -57,13 +57,14 @@ public class BootLifecycleManifestTest {
                 block.contains("android:exported=\"false\""));
     }
 
-    @Test public void manifestDeclaresOnlyTheRequiredNormalBootPermission() throws Exception {
+    @Test public void manifestDeclaresOnlyNormalBootAndUserManagedOverlayAccess() throws Exception {
         String m = read("src/main/AndroidManifest.xml");
         // RECEIVE_BOOT_COMPLETED is required to receive the boot broadcast; it is
         // NORMAL level = install-time, never a runtime prompt, never a user grant.
         assertTrue("RECEIVE_BOOT_COMPLETED required to receive BOOT_COMPLETED",
                 m.contains("android.permission.RECEIVE_BOOT_COMPLETED"));
-        assertEquals("exactly one declared permission", 1, count(m, "<uses-permission"));
+        assertTrue(m.contains("android.permission.SYSTEM_ALERT_WINDOW"));
+        assertEquals("only boot and dock overlay", 2, count(m, "<uses-permission"));
         // No bolt-ons: no foreground service (no persistent notification needed -
         // the system keeps an enabled accessibility service alive), no watchdog.
         assertFalse("no foreground service", m.contains("android.permission.FOREGROUND_SERVICE"));

@@ -6,8 +6,8 @@ android {
         applicationId = "com.roy.bluetoothglassesrouter"
         minSdk = 26
         targetSdk = 34
-        versionCode = 39
-        versionName = "0.38-session-done-wiring"
+        versionCode = 44
+        versionName = "0.43-dock-target"
         testInstrumentationRunner = "com.roy.bluetoothglassesrouter.SmokeInstrumentation"
     }
     compileOptions {

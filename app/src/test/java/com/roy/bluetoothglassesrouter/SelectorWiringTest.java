@@ -62,8 +62,45 @@ public class SelectorWiringTest {
         assertTrue("OUR popup stays on the external display", popup.contains("setLaunchDisplayId"));
     }
 
+    @Test public void attachDoesNotDependOnBackgroundActivityLaunch() throws Exception {
+        String s = read("src/main/java/com/roy/bluetoothglassesrouter/BluetoothGlassesRoutingService.java");
+        String p = read("src/main/java/com/roy/bluetoothglassesrouter/SelectorPopupActivity.java");
+        String delivery = s.substring(s.indexOf("private void popupFromLive()"), s.indexOf("/** Refresh (production path)"));
+        assertFalse("a silently blocked request cannot consume the offer", delivery.contains("gateMarkShown()"));
+        assertFalse("no countdown until window confirmation", delivery.contains("onRowsReady("));
+        String open = s.substring(s.indexOf("manualSession=manual;"), s.indexOf("private String popupSource"));
+        assertTrue("dock must render before requesting a native panel", open.contains("if(!manual){popupFromLive();return;}"));
+        assertTrue(s.contains("dockAttempt.visible("));
+        assertTrue("automatic dock needs a display-bound overlay", p.contains("createWindowContext(")
+                && p.contains("TYPE_APPLICATION_OVERLAY") && p.contains("Settings.canDrawOverlays"));
+        assertFalse(p.contains("extends Presentation") || p.contains("TYPE_ACCESSIBILITY_OVERLAY"));
+        assertTrue(read("src/main/AndroidManifest.xml").contains("android.permission.SYSTEM_ALERT_WINDOW"));
+        assertTrue(read("src/main/java/com/roy/bluetoothglassesrouter/MainActivity.java").contains("ACTION_MANAGE_OVERLAY_PERMISSION"));
+        assertFalse(s.contains("ACTION_MANAGE_OVERLAY_PERMISSION"));
+        assertTrue(s.contains("ACTION_SCREEN_OFF") && s.contains("handler.removeCallbacks(overlayCheck)"));
+        assertTrue(p.contains("DISPLAY_CATEGORY_PRESENTATION"));
+        assertTrue(p.contains("isAttachedToWindow()") && p.contains("isShown()"));
+        assertTrue(p.contains("if (manual)"));
+        assertTrue(s.contains("onPopupVisible("));
+        assertTrue("manual opening must not erase the dock result", s.contains("Last dock window: "));
+        assertTrue("synchronous rendering must receive the selection result before redraw",
+                s.contains("popupFromLive(outcome)"));
+        assertTrue(s.contains("if(!awaitingWindow||session!=popupSessionGen)return;"));
+        assertTrue(s.contains("actualDisplay!=selectorDisplay||!unlocked()"));
+        assertTrue(s.contains("handler.removeCallbacks(manualOpenRun)"));
+        String replacement = s.substring(s.indexOf("private void openCustomPopup(boolean manual)"),
+                s.indexOf("manualSession=manual;"));
+        int cancel = replacement.indexOf("cancel(");
+        assertTrue(cancel >= 0 && cancel < replacement.indexOf("SelectorPopupActivity.stopCurrent()"));
+        assertFalse(replacement.contains("gateMarkShown()"));
+        assertTrue(s.contains("popupWork.retire(acquireSequencer)"));
+        assertTrue(s.contains("confirmPoll=popupWork.confirmation(this::confirmPollStep)"));
+    }
+
     @Test public void attachFiresOnlyTheCustomPopupInSelectorMode() throws Exception {
         String s = read("src/main/java/com/roy/bluetoothglassesrouter/BluetoothGlassesRoutingService.java");
+        assertFalse("automatic inventory must exclude unrelated displays", s.contains("dock.displays(externalDisplays()"));
+        assertFalse("never resolve first match after settle", s.contains("SelectorPopupActivity.dockTarget(displays)"));
         int opener = s.indexOf("handler.postDelayed(openCustomPopupRun,DockMemory.SETTLE)");
         assertTrue("custom popup must be scheduled on attach", opener > 0);
         // Retired attach triggers must stay gone: BT reassert and Remember/Restore never fire.
@@ -83,10 +120,17 @@ public class SelectorWiringTest {
         assertFalse(opener.contains("getY()"));
     }
 
-    @Test public void expectedLaunchChurnNeverCancelsAndStopClearsOptIn() throws Exception {
+    @Test public void expectedLaunchChurnNeverCancelsAndOnlySwitchWritesOptIn() throws Exception {
         String s = read("src/main/java/com/roy/bluetoothglassesrouter/BluetoothGlassesRoutingService.java");
         assertTrue(s.contains("expected launch churn"));
-        assertTrue(s.contains("putBoolean(\"selector_auto_open\",false)"));
+        String main = read("src/main/java/com/roy/bluetoothglassesrouter/MainActivity.java");
+        String write = "putBoolean(\"selector_auto_open\",";
+        assertFalse(s.contains(write));
+        assertTrue(main.contains("setOnCheckedChangeListener((v,on)->prefs.edit()." + write + "on)"));
+        assertEquals(main.indexOf(write), main.lastIndexOf(write));
+        assertTrue(main.contains("Stop current operation"));
+        assertTrue(main.contains(".stopRouting()"));
+        assertFalse(main.contains("postDelayed(()->{service."));
         assertTrue(s.contains("prefs.getBoolean(\"selector_auto_open\",true)"));
     }
 

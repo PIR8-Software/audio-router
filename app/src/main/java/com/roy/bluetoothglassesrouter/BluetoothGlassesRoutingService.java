@@ -27,7 +27,27 @@ public final class BluetoothGlassesRoutingService extends AccessibilityService {
  private boolean watching; private DockMemory dock;
  private int displayCallbacks;
  private final SelectorOpener selectorOpener=new SelectorOpener();
- private final Runnable openCustomPopupRun=()->openCustomPopup();
+ private final Runnable openCustomPopupRun=()->openCustomPopup(false);
+ private final Runnable manualOpenRun=()->openCustomPopup(true);
+ private boolean manualSession, awaitingWindow;
+ private String lastDockWindow="none", pendingOutcome;
+ private ServiceEntry.DockAttempt dockAttempt=new ServiceEntry.DockAttempt();
+ private final Runnable windowTimeout=()->popupFailed("window not confirmed");
+ // Only while the overlay is on screen. Revocation need not send a display event.
+ private final Runnable overlayCheck=new Runnable(){
+  @Override public void run(){
+   if(!manualSession&&checkOverlay())handler.postDelayed(this,250);
+  }
+ };
+ private boolean checkOverlay(){
+  return manualSession||dockAttempt.check(android.provider.Settings.canDrawOverlays(this),unlocked(),
+      SelectorPopupActivity.overlayVisible(selectorDisplay),watching&&selectorMode(),this::popupFailed);
+ }
+ private void cancelScheduledOpen(){
+  if(dock!=null)dock.cancelOffer();
+  handler.removeCallbacks(openCustomPopupRun);
+  handler.removeCallbacks(manualOpenRun);
+ }
  private final Runnable selectorStep=this::selectorAttempt;
 // Auto-acquisition of the idle-capable native picker (source-close lifecycle):
 // when the picker is closed, open it via the bounded opener before enumerating.
@@ -52,9 +72,13 @@ private final AcquireSequencer acquireSequencer=new AcquireSequencer(
  },
  new AcquireSequencer.Host(){
   @Override public long now(){return SystemClock.elapsedRealtime();}
-  @Override public boolean pickerOpen(){Integer d=chooserDisplay();if(d!=null){pickerLastDisplay=d;return true;}return false;}
+  @Override public boolean pickerOpen(){Integer d=chooserDisplay();if(d!=null){pickerLastDisplay=d;dockAttempt.pickerObserved(d);return true;}return false;}
   @Override public boolean verifiedRowPresent(){return panelRowPresent();}
-  @Override public boolean launchVolumePanel(){return BluetoothGlassesRoutingService.this.launchVolumePanel();}
+  @Override public boolean launchVolumePanel(){
+   boolean requested=BluetoothGlassesRoutingService.this.launchVolumePanel();
+   dockAttempt.panelRequested(requested);
+   return requested;
+  }
   @Override public void openPickerDirect(){BluetoothGlassesRoutingService.this.openPickerDirect();}
   @Override public void setFallbackSent(boolean sent){pickerFallbackSent=sent;}
   @Override public void beginSelector(long now){selectorOpener.begin(now);}
@@ -70,7 +94,8 @@ private final AcquireSequencer acquireSequencer=new AcquireSequencer(
 // failed/unconfirmed selection is reported honestly (confirm sound by ear).
 private static final long CONFIRM_POLL_MS=1000;
 private static final long CONFIRM_BUDGET_MS=5000;
-private final Runnable confirmPoll=this::confirmPollStep;
+private final ServiceEntry.PopupWork popupWork=new ServiceEntry.PopupWork();
+private Runnable confirmPoll=popupWork.confirmation(this::confirmPollStep);
 private String confirmLabel;
 private long confirmDeadline=Long.MIN_VALUE;
  // ---- Session-owned native picker cleanup : our popup's Done requests the exact
@@ -113,7 +138,7 @@ private long confirmDeadline=Long.MIN_VALUE;
   // never cancel the popup/acquisition flow through this listener.
   if(StartupGate.internalStateKey(key)||key.startsWith("role_")||KEY_AUTO.equals(key))return;
   cancel("Configuration changed; popup/acquisition cancelled");
-  handler.removeCallbacks(openCustomPopupRun);
+  cancelScheduledOpen();
   updateWatchers();
  };
  // ---- Startup gate: one popup offer per dock session, idempotent
@@ -156,7 +181,7 @@ private long confirmDeadline=Long.MIN_VALUE;
   boolean up=trigger==StartupGate.Trigger.DETACH
    ? SelectorPopupActivity.isOpen()||!SelectorPopupActivity.userClosedLastPopup()
    : SelectorPopupActivity.isOpen();
-  StartupGate.Decision d=StartupGate.decide(gate,trigger,bootCount(),!externalDisplays().isEmpty(),
+  StartupGate.Decision d=StartupGate.decide(gate,trigger,bootCount(),dock.docked(),
    selectorMode(),unlocked(),up,SystemClock.elapsedRealtime());
   persistGate();
   return d;
@@ -169,11 +194,12 @@ private long confirmDeadline=Long.MIN_VALUE;
   */
  void onStartupSignal(String source){
   if(prefs==null)return;
+  if(watching)detect();
+  else dock=new DockMemory(inventory().ids); // no listener while opted out
   StartupGate.Decision d=gateDecide(StartupGate.Trigger.START);
   if(d==StartupGate.Decision.OFFER){
-   handler.removeCallbacks(openCustomPopupRun);
-   handler.postDelayed(openCustomPopupRun,DockMemory.SETTLE);
-   status="Startup signal ("+source+"): dock present; audio selector popup scheduled after settle (one per dock session).";
+   cancelScheduledOpen();
+   offerDock(inventory());
   }else{
    status="Startup signal ("+source+"): "+gateSkipReason(d);
   }
@@ -197,23 +223,33 @@ private long confirmDeadline=Long.MIN_VALUE;
  private final android.content.BroadcastReceiver unlockReceiver=new android.content.BroadcastReceiver(){
   @Override public void onReceive(android.content.Context c,android.content.Intent i){
    if(i!=null&&Intent.ACTION_USER_PRESENT.equals(i.getAction()))onStartupSignal("user-unlock");
+   if(i!=null&&Intent.ACTION_SCREEN_OFF.equals(i.getAction())&&!manualSession&&SelectorPopupActivity.isOpen())
+    popupFailed("screen off");
   }
  };
  private boolean unlockReceiverRegistered;
  private void registerUnlockReceiver(){
   if(unlockReceiverRegistered||prefs==null)return;
   IntentFilter f=new IntentFilter(Intent.ACTION_USER_PRESENT);
+  f.addAction(Intent.ACTION_SCREEN_OFF);
   if(Build.VERSION.SDK_INT>=33)registerReceiver(unlockReceiver,f,Context.RECEIVER_NOT_EXPORTED);
   else registerReceiver(unlockReceiver,f);
   unlockReceiverRegistered=true;
  }
  private final DisplayManager.DisplayListener displayListener=new DisplayManager.DisplayListener(){
-  public void onDisplayAdded(int id){displayCallbacks++;detect();} public void onDisplayChanged(int id){} public void onDisplayRemoved(int id){displayCallbacks++;detect();}
+  public void onDisplayAdded(int id){displayCallbacks++;detect();}
+  public void onDisplayChanged(int id){
+   detect();
+  }
+  public void onDisplayRemoved(int id){
+   displayCallbacks++;detect();
+   if(!manualSession&&id==selectorDisplay&&SelectorPopupActivity.isOpen())popupFailed("desktop removed");
+  }
  };
  @Override protected void onServiceConnected(){
   connected=this;prefs=getSharedPreferences(PREFS,MODE_PRIVATE);
   displays=getSystemService(DisplayManager.class);
-  dock=new DockMemory(externalDisplays());
+  dock=new DockMemory(inventory().ids);
   prefs.registerOnSharedPreferenceChangeListener(preferences);updateWatchers();
   status="Connected. On display attach the audio selector popup opens automatically (switch in the app).";
   registerUnlockReceiver();
@@ -223,18 +259,30 @@ private long confirmDeadline=Long.MIN_VALUE;
   return status+"\nSelector popup on display attach: "+prefs.getBoolean("selector_auto_open",true)
       +". Watching: "+watching+". App-visible external displays: "+externalDisplays().size()+". Display callbacks since service start: "+displayCallbacks+"."
       +"\n"+(dock==null?"Display memory not initialized":dock.diagnostics(SystemClock.elapsedRealtime()))
+      +"\nLast dock window: "+lastDockWindow+"; "+dockAttempt.summary()
       +"\nLast popup target display: "+(selectorDisplay<0?"none":selectorDisplay)
       +". Last panel display (actual): "+(panelLastDisplay<0?"none":panelLastDisplay)+". Last picker display (actual): "+(pickerLastDisplay<0?"none":pickerLastDisplay)+".";
  }
  @Override protected void dump(java.io.FileDescriptor fd,java.io.PrintWriter writer,String[] args){writer.println(prefs==null?"Service not initialized":status());}
  private boolean unlocked(){return !getSystemService(KeyguardManager.class).isKeyguardLocked()&&getSystemService(PowerManager.class).isInteractive();}
  void stopRouting(){
-  cancel("Stopped");handler.removeCallbacks(openCustomPopupRun);handler.removeCallbacks(selectorStep);acquireSequencer.cancel();selectorOpener.end();
-  if(prefs!=null)prefs.edit().putBoolean("selector_auto_open",false).apply();
+  cancel("Current operation stopped; display monitoring setting unchanged.");
+  cancelScheduledOpen();
+  autoFlowSelect=false;
+  gateMarkShown(); // Consume any settle/unlock offer, without changing the watcher.
+  SelectorPopupActivity.stopCurrent();
  }
  private void cancel(String why){
-  handler.removeCallbacks(selectorStep);handler.removeCallbacks(confirmPoll);confirmLabel=null;acquireSequencer.cancel();selectorOpener.end();confirmAutomatic=false;status=why;
+  handler.removeCallbacks(overlayCheck);
+  dockAttempt.retire();
+  if(awaitingWindow&&!manualSession)lastDockWindow="cancelled before confirmation";
+  handler.removeCallbacks(windowTimeout);
+  awaitingWindow=false;
+  popupWork.retire(acquireSequencer);
+  handler.removeCallbacks(selectorStep);handler.removeCallbacks(confirmPoll);confirmLabel=null;
+  selectorOpener.end();autoFlowSelect=false;confirmAutomatic=false;status=why;
   autoCountdown.cancel();handler.removeCallbacks(autoTick);autoRetryDone=false;
+  if(connected==this&&!manualSession)SelectorPopupActivity.releaseDisplay();
  }
  /**
   * No event-driven cancellation remains: expected launch churn never cancels the
@@ -249,8 +297,8 @@ private long confirmDeadline=Long.MIN_VALUE;
  private void updateWatchers(){
   boolean wanted=prefs.getBoolean("selector_auto_open",true);if(wanted==watching)return;
   if(wanted){
-   dock=new DockMemory(externalDisplays());
    displays.registerDisplayListener(displayListener,handler);
+   dock=new DockMemory(inventory().ids);
    watching=true;
   }else{
    displays.unregisterDisplayListener(displayListener);
@@ -258,34 +306,52 @@ private long confirmDeadline=Long.MIN_VALUE;
   }
  }
  private Set<Integer> externalDisplays(){Set<Integer> ids=new HashSet<>();for(Display d:displays.getDisplays())if(d.getDisplayId()!=Display.DEFAULT_DISPLAY)ids.add(d.getDisplayId());return ids;}
+ private DockMemory.Inventory inventory(){return SelectorPopupActivity.inventory(displays);}
+ private void offerDock(DockMemory.Inventory current){
+  dock.offer();
+  status=dock.pin()<0?"No unambiguous desktop; automatic popup withheld.":"Waiting for desktop to wake.";
+  scheduleDock(current);
+ }
+ private void scheduleDock(DockMemory.Inventory current){
+  if(dock.schedule(current)){
+   handler.postDelayed(openCustomPopupRun,DockMemory.SETTLE);
+   status="Display attached; custom audio selector popup scheduled after settle (our popup opens, not the native panel).";
+  }
+ }
  private void detect(){
   if(!watching)return;long now=SystemClock.elapsedRealtime();
-  if(dock.displays(externalDisplays(),now)){
+  DockMemory.Inventory current=inventory();
+  boolean wasDocked=dock.docked();
+  if(dock.displays(current.ids,now)){
    cancel("Display attached.");
-   handler.removeCallbacks(openCustomPopupRun);handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
+   cancelScheduledOpen();handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
    selectorOpener.end();
    StartupGate.Decision d=gateDecide(StartupGate.Trigger.ATTACH);
    if(d==StartupGate.Decision.OFFER){
-    // Selector mode: our custom popup is the attach UX (the native panel-only opener is
-    // not accepted). It opens on the external display after the settle.
-    handler.postDelayed(openCustomPopupRun,DockMemory.SETTLE);
-    status="Display attached; custom audio selector popup scheduled after settle (our popup opens, not the native panel).";
+    offerDock(current);
    }else{
     status="Display attached; "+gateSkipReason(d);
    }
-  }else if(!dock.docked()){
-   handler.removeCallbacks(openCustomPopupRun);handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
+  }else if(wasDocked&&!dock.docked()){
+   cancelScheduledOpen();handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
    selectorOpener.end();
    gateDecide(StartupGate.Trigger.DETACH); // remember detach for reconnect dedup/restore
+   SelectorPopupActivity.releaseDisplay();
    cancel("Display detached.");
+  }else if(dock.docked()){
+   if(!manualSession&&SelectorPopupActivity.isOpen()&&!current.ready(selectorDisplay))
+    popupFailed("desktop unavailable or ambiguous");
+   scheduleDock(current);
   }
  }
  // ---- Custom external selector popup: live rows from the idle native picker ----
  private boolean selectorMode(){return prefs!=null&&prefs.getBoolean("selector_auto_open",true);}
  void scheduleCustomPopupTest(){
   if(prefs==null){status="Service not initialized.";return;}
-  handler.removeCallbacks(openCustomPopupRun);handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
+  cancelScheduledOpen();handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
   selectorOpener.end();
+  dock.offer();
+  if(!dock.schedule(inventory())){dock.cancelOffer();status="No unique awake desktop.";return;}
   handler.postDelayed(openCustomPopupRun,5000);
   status="Custom popup-on-attach test scheduled in 5 s (our popup opens on the external display).";
  }
@@ -294,17 +360,35 @@ private long confirmDeadline=Long.MIN_VALUE;
   *  automation: volume panel -> one identity-verified row tap) BEFORE enumerating, so the popup is
   *  populated without any manual phone step. If acquisition is impossible, show the last real
   *  snapshot CLEARLY MARKED STALE (never hidden, never presented as validated). */
- void openCustomPopupNow(){openCustomPopup();}
- private void openCustomPopup(){
+ void scheduleManualOpen(){
+  cancelScheduledOpen();
+  handler.postDelayed(manualOpenRun,300);
+ }
+ private void openCustomPopup(boolean manual){
   long now=SystemClock.elapsedRealtime();
   if(prefs==null){status="Service not initialized.";return;}
+  if(!manual&&!selectorMode()){status="Display monitoring off; automatic popup skipped.";return;}
+  int target=manual?-1:dock.settle(inventory());
+  if(!manual&&target<0){status="Desktop asleep, changed or ambiguous; popup withheld.";return;}
   if(!unlocked()){status="Locked; audio selector popup not opened.";return;}
+  // Host teardown suppresses user-close callbacks. Retire service work first,
+  // while the previous dock diagnostic still belongs to the previous session.
+  cancel("Opening a new popup.");
+  SelectorPopupActivity.stopCurrent(); // retire the previous host and any late intents
+  manualSession=manual;
+  if(!manual){
+   dockAttempt=new ServiceEntry.DockAttempt();
+   selectorDisplay=target;
+  }
+  panelLastDisplay=pickerLastDisplay=-1;
   // Fresh popup session: at most ONE auto-select countdown may start for it (and
   // only after usable live rows are ready) - route auto-refreshes never rearm it.
   popupSessionGen=popupSessionGen==Long.MAX_VALUE?1:popupSessionGen+1;
   ServiceEntry.beginPopupSession(doneMemory);
   autoCountdown.newSession(popupSessionGen);autoRetryDone=false;
   if(autoSelectEnabled())autoCountdown.enable(popupSessionGen,false,now);
+  // Dock must be visible before any native helper. Manual Open already has a user gesture.
+  if(!manual){popupFromLive();return;}
   ChooserLifecycle.Plan plan=ChooserLifecycle.plan(chooserOpen(),acquirePossible(now));
   if(plan==ChooserLifecycle.Plan.ACQUIRE_THEN_ENUMERATE){
    // Source closed: open the idle-capable native picker first, then populate from it.
@@ -314,24 +398,74 @@ private long confirmDeadline=Long.MIN_VALUE;
   }
   popupFromLive();
  }
+ private String popupSource(){return manualSession?"Manual":"Dock";}
+ private void popupFailed(String reason){
+  cancel(popupSource()+" popup: "+reason+". Use Open audio selector in the app.");
+  if(!manualSession)lastDockWindow=reason;
+  SelectorPopupActivity.stopCurrent();
+ }
+ void onPopupVisible(long session,int actualDisplay){
+  if(!awaitingWindow||session!=popupSessionGen)return;
+  if(actualDisplay!=selectorDisplay||!unlocked()){
+   popupFailed("wrong display or phone locked");return;
+  }
+  if(!checkOverlay())return;
+  handler.removeCallbacks(windowTimeout);
+  awaitingWindow=false;
+  gateMarkShown();
+  boolean live=SelectorPopupActivity.hasLiveRows();
+  status=popupSource()+" popup visible on display "+actualDisplay+(live?"; live outputs.":"; no live outputs.");
+  if(!manualSession){
+   lastDockWindow=status;
+   handler.removeCallbacks(overlayCheck);
+   handler.postDelayed(overlayCheck,250);
+   dockAttempt.stage="visible";
+   dockAttempt.visible(live,!live&&!chooserOpen()&&acquirePossible(SystemClock.elapsedRealtime()),
+       acquireSequencer,this::popupFromLive);
+  }
+  if(pendingOutcome!=null)status=pendingOutcome;
+  if(live&&autoSelectEnabled()&&autoCountdown.onRowsReady(popupSessionGen,SystemClock.elapsedRealtime()))scheduleAutoTick();
+ }
+ private void showPopup(List<SpikeMapper.Row> rows,String prov,boolean stale){
+  if(!unlocked()){popupFailed("phone locked");return;}
+  if(manualSession)selectorDisplay=SelectorOpener.pickDisplay(externalDisplays());
+  awaitingWindow=true;
+  status=popupSource()+" popup requested on display "+selectorDisplay+"; waiting for window.";
+  if(!manualSession)lastDockWindow=status;
+  handler.removeCallbacks(windowTimeout);
+  handler.postDelayed(windowTimeout,3000);
+  try{
+   if(!SelectorPopupActivity.deliver(this,rows,prov,stale,popupSessionGen,manualSession,selectorDisplay,dockAttempt))
+    popupFailed("permission".equals(dockAttempt.stage)?"Display over other apps not allowed":"no matching external desktop");
+  }catch(android.view.WindowManager.InvalidDisplayException|android.view.WindowManager.BadTokenException|SecurityException|IllegalArgumentException|UnsupportedOperationException e){
+   String reason=e.getClass().getSimpleName();
+   if(!manualSession){
+    Display d=displays.getDisplay(selectorDisplay);
+    boolean valid=d!=null&&d.isValid();
+    dockAttempt.target(selectorDisplay,valid,valid?d.getState():Display.STATE_UNKNOWN,
+        valid&&(d.getFlags()&Display.FLAG_PRESENTATION)!=0);
+    if(e instanceof android.view.WindowManager.InvalidDisplayException)
+     reason+=" "+ServiceEntry.DockAttempt.rejection(e.getMessage())+(valid?" (display still valid; window rejected)":" (display gone)");
+   }
+   popupFailed(reason);
+  }
+ }
  /** Populate the external popup from the live native picker, or fall back to the marked stale snapshot. */
  private void popupFromLive(){
+  popupFromLive(null);
+ }
+ private void popupFromLive(String outcome){
+  // The overlay renders synchronously, so supply the result before setting content.
+  pendingOutcome=outcome;
   long now=SystemClock.elapsedRealtime();
-  gateMarkShown(); // the popup is launching now: this session's offer is consumed exactly once
   List<SpikeMapper.Row> rows=spikeEnumerate();
   if(!rows.isEmpty()){
    saveSnapshot(rows,now);
    // Done ownership is the POPUP session (attach/explicit open), stable across route
    // auto-refresh and picker reacquire - never a per-enumeration generation.
    String prov="Visible outputs enumerated live from the system media output dialog at "+now+"; visible rows="+rows.size()+"; "+spikeDiag()+"; panel display (actual): "+(panelLastDisplay<0?"none":panelLastDisplay)+", picker display (actual): "+(pickerLastDisplay<0?"none":pickerLastDisplay)+" (visible subset - the system chooser may scroll to hide more; never a claim of ALL outputs; the native volume panel opens on the phone display only and the picker at its observed display above; our popup's Done dismisses only the verified session-owned picker's exact Done control; the app never routes)";
-   SelectorPopupActivity.launch(this,rows,prov,popupSessionGen);
-   selectorDisplay=SelectorOpener.pickDisplay(externalDisplays());
-   SelectorPopupActivity.lastResult="Popup loaded: "+rows.size()+" live row(s) on display "+selectorDisplay+".";
-   // Usable live rows are ready NOW: start at most one pending auto-select countdown
-   // for this popup session (pending explicit enable / session opt-in only - a route
-   // auto-refresh after a user choice or selection never rearms anything).
-   if(autoSelectEnabled()&&autoCountdown.onRowsReady(popupSessionGen,SystemClock.elapsedRealtime()))scheduleAutoTick();
-   status="Custom audio selector popup opening on display "+selectorDisplay+"; tap a Select row to route. The app never routes.";
+   SelectorPopupActivity.lastResult=outcome!=null?outcome:rows.size()+" live row(s).";
+   showPopup(rows,prov,false);
    return;
   }
   // No live dialog: show the persistent snapshot with a clear stale marker (rows are real history,
@@ -340,12 +474,10 @@ private long confirmDeadline=Long.MIN_VALUE;
   String prov=snap.isEmpty()
    ? "Live enumeration empty (native picker closed or no readable rows; diag: "+spikeDiag()+"). Tap Refresh outputs to reopen the idle native picker and load real outputs. No fake choices shown."
    : "STALE snapshot (live enumeration empty: native picker closed or unreadable; rows below are the last REAL enumeration, NOT validated now): visible rows="+snap.size()+". Tap Refresh to reacquire the idle native picker and reload live rows; a Select tap on a stale row revalidates live before any click.";
-  SelectorPopupActivity.launch(this,snap,prov,true,popupSessionGen);
-  selectorDisplay=SelectorOpener.pickDisplay(externalDisplays());
-  SelectorPopupActivity.lastResult=snap.isEmpty()
+  SelectorPopupActivity.lastResult=outcome!=null?outcome:snap.isEmpty()
    ? "Popup loaded: no rows (see provenance); Refresh reopens the native picker."
    : "Popup loaded: STALE snapshot ("+snap.size()+" row(s), not validated).";
-  status="Custom audio selector popup opening on display "+selectorDisplay+"; showing "+(snap.isEmpty()?"no choices":"STALE snapshot rows (not validated)")+" - the app never routes.";
+  showPopup(snap,prov,true);
  }
  /** Refresh (production path): {@link ServiceEntry#refreshOutputs} owns the entry
   *  decisions (pending ownership, chooser-open, cooldown). This method only supplies
@@ -374,6 +506,7 @@ private static final class PickerDone{
  *  session, repeat tap); never a blind back-key dismiss, never an arbitrary window
  *  dismiss, never the picker's stop-casting control. No route/volume change. */
 String closeOwnedPicker(long requestSession){
+ if(!checkOverlay())return "Popup unavailable; picker unchanged.";
  return ServiceEntry.closeOwnedPicker(acquireSequencer,requestSession,doneMemory,popupSessionGen,prefs!=null,this::lookupVerifiedPicker,message->status=message);
 }
 /** Adapter only: identity discovery stays in {@link #verifiedPickerDone}. The seam owns the click predicate and the one-shot write. */
@@ -478,6 +611,7 @@ private void scheduleAutoTick(){
  handler.postDelayed(autoTick,Math.max(50,Math.min(200,rem)));
 }
 private void autoTickStep(){
+ if(!checkOverlay())return;
  long now=SystemClock.elapsedRealtime();
  if(!autoCountdown.isArmed()){handler.removeCallbacks(autoTick);return;}
  if(!SelectorPopupActivity.isOpen()){
@@ -513,6 +647,7 @@ private void autoSelectExpiry(){
  status=msg;SelectorPopupActivity.lastResult=msg;
 }
 private void autoSelectAfterAcquire(){
+ if(!checkOverlay())return;
  List<SpikeRowNode> found=spikeRows();
  List<SpikeMapper.Row> rows=new java.util.ArrayList<>();
  for(SpikeRowNode n:found)rows.add(n.row);
@@ -631,6 +766,7 @@ private List<SpikeMapper.Row> loadSnapshot(){
    *  never the rotating external ids, and never OS-placed. Exactly one identity-verified
    *  output row tap follows via selectorAttempt; the app still never dismisses native UI. */
   private boolean launchVolumePanel(){
+  if(!checkOverlay())return false;
   try{
    Intent i=new Intent(SelectorOpener.PANEL_ACTION).setPackage(SelectorOpener.SETTINGS_PKG)
      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -645,6 +781,7 @@ private List<SpikeMapper.Row> loadSnapshot(){
   *  package_name extra). Opens the real media output dialog wherever the OS places it;
   *  the app never clicks anything inside it and never routes. */
  private void openPickerDirect(){
+  if(!checkOverlay())return;
   try{
    sendBroadcast(new Intent(PICKER_OPENER_ACTION).setPackage(PICKER_OPENER_PKG)
      .putExtra(PICKER_OPENER_EXTRA,getPackageName()));
@@ -654,6 +791,7 @@ private List<SpikeMapper.Row> loadSnapshot(){
  }
  private void scheduleSelectorStep(){handler.removeCallbacks(selectorStep);handler.postDelayed(selectorStep,250);}
  private void selectorAttempt(){
+  if(!checkOverlay())return;
   long now=SystemClock.elapsedRealtime();
   if(!selectorOpener.stepping(now)){
    if(!pickerFallbackSent&&selectorOpener.expired(now)){
@@ -719,7 +857,10 @@ private List<SpikeMapper.Row> loadSnapshot(){
       // Panel window identity is OBSERVED here even when the row is inert (the click
       // gate below refuses disabled/non-clickable rows): the status line then reports
       // the volume panel's ACTUAL display tapped or not.
-      if(SelectorOpener.rowLabel(t))panelLastDisplay=windowDisplay(w);
+      if(SelectorOpener.rowLabel(t)){
+       panelLastDisplay=windowDisplay(w);
+       if(row.isVisibleToUser())dockAttempt.panelObserved(panelLastDisplay);
+      }
       if(SelectorOpener.rowValid(String.valueOf(row.getPackageName()),t,s,row.isVisibleToUser(),row.isEnabled(),row.isClickable()))
        out.add(new PanelRow(AccessibilityNodeInfo.obtain(row),windowDisplay(w),t+"|"+s));
      }finally{if(title!=null)title.recycle();if(summary!=null)summary.recycle();row.recycle();}
@@ -790,11 +931,11 @@ private List<SpikeMapper.Row> loadSnapshot(){
     : spikeSelectOn(found,rows,label,shownTitles);
    // Dismissed while the async reacquire was pending: the popup is never reopened
    // behind the user and the native helper is never restarted for it.
-   if(ChooserLifecycle.continuationAllowed(SelectorPopupActivity.isOpen(),SelectorPopupActivity.userClosedLastPopup()))popupFromLive();
-   SelectorPopupActivity.lastResult=outcome; // set after relaunch so the selection outcome wins
-   status=outcome;
+   if(ChooserLifecycle.continuationAllowed(SelectorPopupActivity.isOpen(),SelectorPopupActivity.userClosedLastPopup()))popupFromLive(outcome);
+   else {SelectorPopupActivity.lastResult=outcome;status=outcome;}
   }
   private String spikeSelectOn(List<SpikeRowNode> found,List<SpikeMapper.Row> rows,String label,List<String> shownTitles){
+   if(!checkOverlay())return "Popup unavailable; nothing selected.";
    // Revalidation gate: the live list must still match exactly what the user was shown;
    // anything else is stale -> refuse the click (stale-list refresh, never wrong-route click).
    if(ChooserLifecycle.gate(true,titles(rows),shownTitles)==ChooserLifecycle.Gate.REFUSE_STALE){
@@ -819,12 +960,14 @@ private List<SpikeMapper.Row> loadSnapshot(){
  // ---- Post-selection bounded route confirmation + auto refresh (no manual Refresh) ----
  private void scheduleSelectionConfirm(String label){
   handler.removeCallbacks(confirmPoll);
+  confirmPoll=popupWork.confirmation(this::confirmPollStep);
   confirmLabel=label;
   confirmAutomatic=autoFlowSelect;autoFlowSelect=false; // auto flow only: one-shot flag
   confirmDeadline=SystemClock.elapsedRealtime()+CONFIRM_BUDGET_MS;
   handler.postDelayed(confirmPoll,CONFIRM_POLL_MS);
  }
  private void confirmPollStep(){
+  if(!checkOverlay())return;
   String label=confirmLabel;
   if(label==null){handler.removeCallbacks(confirmPoll);return;}
   List<SpikeRowNode> found=spikeRows();
@@ -870,9 +1013,7 @@ private List<SpikeMapper.Row> loadSnapshot(){
    List<SpikeMapper.Row> rows=spikeEnumerate();
    boolean confirmed=ChooserLifecycle.selectionConfirmed(rows,label);
    String outcome=ChooserLifecycle.confirmStatus(confirmed,label,ChooserLifecycle.currentTitle(rows),!rows.isEmpty());
-   popupFromLive();
-   SelectorPopupActivity.lastResult=outcome; // set after relaunch so the outcome wins
-   status=outcome;
+   popupFromLive(outcome);
   };
   long now=SystemClock.elapsedRealtime();
   if(chooserOpen()){apply.run();return;}
@@ -912,7 +1053,7 @@ private List<SpikeMapper.Row> loadSnapshot(){
    // Actionable diagnostics only (counts + observed display identity); no internal
    // resource-id dumps or debug flag strings in user-visible text.
    spikeDiag="dialog="+dialogs+" scope="+listName+" items="+items+" rows="+out.size()+" dialogDisplays="+dialogDisplays;
-   if(dialogs==1)pickerLastDisplay=dialogDisplays.get(0); // actual picker display (window identity)
+   if(dialogs==1){pickerLastDisplay=dialogDisplays.get(0);dockAttempt.pickerObserved(pickerLastDisplay);}
    return dialogs==1?out:new java.util.ArrayList<SpikeRowNode>(); // ambiguous dialog: refuse all
   }
   /** Visible nodes whose view id short name matches, regardless of resource-package namespace. */
@@ -1011,9 +1152,10 @@ private List<SpikeMapper.Row> loadSnapshot(){
  @Override public void onDestroy(){cleanup();super.onDestroy();}
  private void cleanup(){
   cancel("Disconnected");
-  handler.removeCallbacks(openCustomPopupRun);handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
+  if(unlockReceiverRegistered){unregisterReceiver(unlockReceiver);unlockReceiverRegistered=false;}
+  cancelScheduledOpen();handler.removeCallbacks(selectorStep);acquireSequencer.cancel();
   if(watching){displays.unregisterDisplayListener(displayListener);watching=false;}
   if(prefs!=null)prefs.unregisterOnSharedPreferenceChangeListener(preferences);
-  if(connected==this)connected=null;
+  if(connected==this){SelectorPopupActivity.releaseDisplay();connected=null;}
  }
 }

@@ -7,8 +7,8 @@ When the external screen steals media output from the phone speaker or a
 Bluetooth device, this app puts a compact chooser on that external screen so
 you can pick the output you actually want. No root.
 
-Package `com.roy.bluetoothglassesrouter`. Version name `0.38-session-done-wiring`,
-versionCode 39. Project source is MIT; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Package `com.roy.bluetoothglassesrouter`. Version name `0.43-dock-target`,
+versionCode 44. Project source is MIT; see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 ## Who it is for
 
@@ -27,6 +27,21 @@ After you enable the accessibility service, attaching an external display can
 open a compact Android-style chooser on that screen. The rows are the outputs
 the system chooser is offering right now, not a saved catalog and not a guess.
 
+Automatic opens require **Display over other apps**. The compact application
+overlay uses a public, awake, non-default display in Android's presentation
+category. Automatic opening requires a single such candidate. A sleeping
+display still counts, but the popup waits for it to wake. If targets change
+or become ambiguous during setup, use manual Open or disconnect all candidate
+displays and reconnect one. The overlay does not take keyboard focus or dim
+the desktop. The app waits
+for a visible chooser window on that screen before
+counting the offer as shown or requesting the native volume panel. Auto-select
+waits for live rows. If permission is denied or Android rejects the window,
+use **Open audio selector** in the app; it needs no overlay access. The last dock
+result survives manual Open in the same service process. It records the window
+stage, display state and IDs, panel request versus observation, picker display
+and live-row availability. A request alone does not mean Android opened the panel.
+
 Each real output row can be marked **Preferred** or **Fallback**. The two roles
 are distinct. A saved role stays associated with that exact row name while the
 device is away, and is used again only if that same row is offered live.
@@ -36,6 +51,11 @@ down visibly, then selects Preferred if that row is live and usable, otherwise
 Fallback. If the chosen role is absent, ambiguous, or unreadable, the popup
 stays open and says so. Manual selection, Done, and turning Auto-select off
 cancel the countdown immediately.
+
+**Stop current operation** cancels pending work and closes Audio Router’s popup.
+It does not undo an output change or turn monitoring on or off. Use **Open the
+audio selector popup on display attach** to change monitoring. If it was off
+before upgrading, it stays off.
 
 Manual selection refreshes the list and leaves the chooser open until Done.
 A confirmed automatic selection closes both owned windows — the custom popup
@@ -83,12 +103,17 @@ Refresh asks the system chooser again. Done closes the popup.
 `minSdk` is 26. `compileSdk` and `targetSdk` are 34. That is the build
 contract, not a promise that every Android version in between works.
 
-Owner hardware evidence is narrow: a Pixel 11 running Android 17. The owner
-reported a successful real reboot on the accepted **0.35** build (versionCode
-36). The reviewed **0.38** source in this repository (versionCode 39) does not
-include a reboot proof taken after that update. Do not read the 0.35 reboot as
-proof that 0.38 still resumes after boot. Sound and hotplug still need to be
-confirmed by ear on your own setup.
+On a Pixel 11 Pro XL running Android 17, **v43** (versionCode 43) opened the
+popup automatically on a single DOPESPLAY attach after overlay access was
+granted. The owner confirmed that audio switched to the correct device.
+That test did not cover multiple displays or reboot. The owner's successful
+reboot test was on **0.35** (versionCode 36), not v43 or v44.
+
+The in-place update from v43 to **v44** on that Pixel preserved user settings
+and overlay access. The watcher resumed, and the installed APK matched the
+reviewed build byte for byte. The new targeting logic was tested offline;
+we have not verified a fresh attach, audio switching, multiple displays or
+reboot on v44 hardware.
 
 ## Setup
 
@@ -99,10 +124,13 @@ confirmed by ear on your own setup.
    the menu and **Allow restricted settings**.
 3. Settings → Accessibility → installed apps → Audio Router. Read the warning.
    Enable the service only if you accept it.
-4. Leave **Open the audio selector popup on display attach** on. Attach the
+4. For automatic opens, tap **Display over other apps**, select Audio Router
+   if Android shows a list, and allow it in Settings. The app cannot grant this.
+5. Leave **Open the audio selector popup on display attach** on. Attach the
    display. Choose an output on the external screen. Confirm the sound by ear.
 
-The app requests no runtime permissions. `RECEIVE_BOOT_COMPLETED` is an
+`SYSTEM_ALERT_WINDOW` is special access, not a runtime permission prompt.
+`RECEIVE_BOOT_COMPLETED` is an
 install-time normal permission so the platform can deliver boot and update
 broadcasts. Nothing starts before the user unlocks the phone.
 
@@ -117,9 +145,8 @@ export ANDROID_HOME=/path/to/android-sdk
 ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
 ```
 
-`testDebugUnitTest` is the single unit-test variant. A clean run of this
-candidate completed 208 tests in 20 suites, with 0 failures, 0 errors, and 0
-skipped. `lintDebug` reported 0 errors and 10 warnings. Do not commit
+`testDebugUnitTest` is the single unit-test variant. The v44 offline run
+passed 224 tests with none skipped. `lintDebug` reported 0 errors and 10 warnings. Do not commit
 `local.properties`, keystores, or build outputs. Debug APK path after a
 successful assemble:
 
